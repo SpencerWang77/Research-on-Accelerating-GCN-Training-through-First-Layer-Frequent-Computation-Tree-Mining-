@@ -67,6 +67,29 @@ class TestPatternMining(unittest.TestCase):
         classes = sorted({p.class_label for p in patterns})
         self.assertEqual(classes, [0, 1])
 
+    def test_exact_mode_one_pattern_per_unique_tree(self):
+        # Two distinct (features+structure) trees, each repeated 3 times.
+        # Exact mode should emit two full-mask patterns.
+        t_a = make_tree([0, 1], [1, 1], [[1], []])
+        t_b = make_tree([2, 1], [1, 1], [[1], []])  # different root feature
+        from src.canonical import canonical_label as cl
+        labeled = [(cl(t_a, mode="exact"), t_a, 0)] * 3 + \
+                  [(cl(t_b, mode="exact"), t_b, 0)] * 3
+        patterns = mine_patterns(labeled, theta=2, num_features=4,
+                                 per_class=False, mode="exact")
+        self.assertEqual(len(patterns), 2)
+        for p in patterns:
+            self.assertTrue(p.mask.all().item())     # exact mode => full mask
+            self.assertEqual(p.freq, 3)
+
+    def test_exact_mode_threshold(self):
+        t_a = make_tree([0, 1], [1, 1], [[1], []])
+        from src.canonical import canonical_label as cl
+        labeled = [(cl(t_a, mode="exact"), t_a, 0)] * 2
+        patterns = mine_patterns(labeled, theta=5, num_features=4,
+                                 per_class=False, mode="exact")
+        self.assertEqual(len(patterns), 0)
+
     def test_different_structures_are_separate_groups(self):
         # Star of 2 vs star of 3 children -- different structural labels
         # so different groups; only one of them reaches theta.

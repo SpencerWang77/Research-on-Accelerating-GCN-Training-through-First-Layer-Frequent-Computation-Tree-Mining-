@@ -1,18 +1,20 @@
 """Canonical labeling and canonicalization for rooted computation trees.
 
-Two labelings live here:
+Two label modes are supported:
 
-- ``canonical_label(tree)`` -- STRUCTURE ONLY. Uses degrees + shape; ignores
-  features. Two trees with the same canonical_label are structurally
-  isomorphic, but may differ in node features. This is the key used to
-  group trees during sub-feature pattern mining.
+  - 'exact'      : label includes features AND degrees. Two trees with
+                   the same label are structurally AND featurally
+                   identical -- exact tree matching, MIRAGE-style.
 
-- ``canonicalize_tree(tree)`` -- produces a tree whose children at every
-  internal node are sorted by (structural_key, featural_key_as_tiebreaker).
-  The result has a deterministic position ordering: two trees that are
-  structurally isomorphic AND have the same feature multiset at every
-  orbit will canonicalize to the same positional layout. Used to give the
-  miner a well-defined "position i" across trees in a structural group.
+  - 'subfeature' : label uses degrees + shape only, no features. Two
+                   trees with the same label have the same structure
+                   but may differ in features; sub-feature mining then
+                   picks a (mask, X_freq) signature inside each group.
+
+In subfeature mode, ``canonicalize_tree`` is also used to rewrite the
+tree's child order into a deterministic layout so position-by-position
+feature comparisons are well-defined. Exact mode does not need this
+rewriting -- the label encodes everything needed for matching.
 """
 
 from dataclasses import dataclass, field
@@ -24,8 +26,8 @@ class Tree:
     """Rooted computation tree.
 
     features[i] : feature index at tree position i (root = 0).
-    degrees[i]  : ORIGINAL graph degree of the node that tree-position i was
-                  extracted from. Required for the GCN's symmetric
+    degrees[i]  : ORIGINAL graph degree of the node that tree-position i
+                  was extracted from. Required for the GCN's symmetric
                   normalization to match.
     children[i] : tree-node indices that are children of position i.
     """
@@ -38,10 +40,10 @@ class Tree:
         return len(self.features)
 
 
-# ---- structural and featural labels --------------------------------------
+# ---- label flavors --------------------------------------------------------
 
 def _structural_label(tree: Tree, node: int):
-    """Knuth tuple using degrees + shape only. No features."""
+    """Knuth tuple using degrees + shape only. Features ignored."""
     d = tree.degrees[node]
     if not tree.children[node]:
         return (d,)
@@ -49,15 +51,22 @@ def _structural_label(tree: Tree, node: int):
     return (d, sub)
 
 
+def _full_label(tree: Tree, node: int):
+    """Knuth tuple using features AND degrees AND shape. Exact match."""
+    f = tree.features[node]
+    d = tree.degrees[node]
+    if not tree.children[node]:
+        return (f, d)
+    sub = tuple(sorted(_full_label(tree, c) for c in tree.children[node]))
+    return (f, d, sub)
+
+
 def _featural_label(tree: Tree, node: int):
-    """Auxiliary label using features. Used only as the tiebreaker when
-    children share a structural label, so canonicalization stays
-    deterministic across siblings."""
+    """Tiebreaker used by canonicalize_tree to disambiguate siblings
+    that have the same structural label."""
     f = tree.features[node]
     if not tree.children[node]:
         return (f,)
-    # Sort children by joint (struct, feat) key to keep the featural label
-    # consistent with the canonical ordering.
     keyed = sorted(tree.children[node],
                    key=lambda c: (_structural_label(tree, c),
                                   _featural_label(tree, c)))
@@ -65,37 +74,41 @@ def _featural_label(tree: Tree, node: int):
     return (f, sub)
 
 
-def canonical_label(tree: Tree) -> str:
-    """Structure-only canonical label.
+def canonical_label(tree: Tree, mode: str = "subfeature") -> str:
+    """Canonical string label.
 
-    Trees with the same label are structurally isomorphic. Features may
-    still differ; that is what the sub-feature mining captures.
+    mode='exact'      : full Knuth tuple (features + degrees + shape).
+    mode='subfeature' : structure + degrees, no features.
     """
-    return repr(_structural_label(tree, 0))
+    if mode == "exact":
+        return repr(_full_label(tree, 0))
+    if mode == "subfeature":
+        return repr(_structural_label(tree, 0))
+    raise ValueError(f"Unknown mode: {mode!r}")
 
 
-# ---- canonicalize the tree's position ordering ---------------------------
+# ---- canonicalize the tree's position ordering (subfeature mode only) ----
 
 def canonicalize_tree(tree: Tree) -> Tuple[Tree, List[int]]:
     """Reorder children at every node so positions are deterministic.
 
-    Sort key per child = (structural_subtree_label, featural_subtree_label).
-    Tie-breaking by features ensures that two trees with the same
-    structural label AND the same feature multiset at every orbit
-    canonicalize to the same positional layout.
+    Used only in subfeature mode: when trees with the same structural
+    label have different feature multisets at the same orbit, position
+    ordering would otherwise be ambiguous. Sorting by
+    (structural_subtree_label, featural_subtree_label) makes positions
+    consistent across all trees in a structural group.
 
     Returns
     -------
-    new_tree : the canonical tree (a fresh Tree, the input is not mutated).
-    old_to_new : list of length n; old_to_new[i] is the new position of
-                 input tree's position i. Used to remap auxiliary data
-                 (e.g. graph_nodes_per_position) into the canonical layout.
+    new_tree   : the canonical tree (a fresh Tree).
+    old_to_new : list of length n; old_to_new[i] is the new position
+                 of input tree's position i. Used to remap auxiliary
+                 data (e.g. graph_nodes_per_position).
     """
     n = tree.num_nodes
     struct_keys: List = [None] * n
     feat_keys:   List = [None] * n
 
-    # Post-order DFS to compute keys without mutating the input tree.
     def compute(node: int) -> None:
         if not tree.children[node]:
             struct_keys[node] = (tree.degrees[node],)
@@ -112,9 +125,8 @@ def canonicalize_tree(tree: Tree) -> Tuple[Tree, List[int]]:
 
     compute(0)
 
-    # DFS once more in canonical order to assign new indices.
-    new_features: List[int]      = []
-    new_degrees:  List[int]      = []
+    new_features: List[int]       = []
+    new_degrees:  List[int]       = []
     new_children: List[List[int]] = []
     old_to_new = [-1] * n
 

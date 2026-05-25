@@ -60,7 +60,12 @@ class CachedGCN(nn.Module):
         source = agg.clone()
         if hit_mask.any():
             pids = pattern_ids[hit_mask]
-            source[hit_mask] = C_p_root[pids] + residual_X[hit_mask]
+            if self.cache.mode == "exact":
+                # Full-mask patterns => X_res is identically zero on hits;
+                # skip the residual gather + add entirely.
+                source[hit_mask] = C_p_root[pids]
+            else:
+                source[hit_mask] = C_p_root[pids] + residual_X[hit_mask]
 
         Z = self.W1(source)
         h = F.relu(Z)

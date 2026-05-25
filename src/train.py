@@ -37,7 +37,10 @@ def verify_lossless_full(std: StandardGCN,
         source = data.agg.clone()
         if hit_mask.any():
             pids = data.pattern_ids[hit_mask]
-            source[hit_mask] = C_p_root[pids] + data.residual_X[hit_mask]
+            if cached.cache.mode == "exact":
+                source[hit_mask] = C_p_root[pids]
+            else:
+                source[hit_mask] = C_p_root[pids] + data.residual_X[hit_mask]
         z_cached = cached.W1(source)
 
         diff = (z_std - z_cached).abs().max().item()

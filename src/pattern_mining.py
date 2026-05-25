@@ -1,23 +1,21 @@
-"""Sub-feature frequent-pattern mining.
+"""Pattern mining.
 
-For each (structural canonical label, class) group of canonicalized trees:
+Two modes:
 
-  1. Greedily find a (mask, X_freq) signature with >= theta agreements:
-     - Start mask = all True, X_freq[u] = one-hot of the per-position
-       mode feature across the group.
-     - If fewer than theta trees agree on every masked position, drop the
-       most variable position (lowest mode count) and retry. Repeat until
-       theta agreements are reached, or no useful mask remains.
+  - 'exact'      : dedupe the input by canonical label, emit one Pattern
+                   per unique label whose count >= theta. Full mask
+                   (every position fixed), X_freq = the representative
+                   tree's one-hot features. Residual is always zero on
+                   hit; lookup is "label matches => hit" with no per-
+                   position feature check needed. This is the original
+                   exact-tree-matching pipeline.
 
-  2. Emit the pattern, REMOVE the matching trees from the group, and
-     restart at step 1 with the leftovers. This iterative peeling means
-     a structural group can contribute MULTIPLE patterns -- one per
-     dominant sub-feature signature inside it.
-
-The output is a list of Pattern objects, possibly several under the
-same structural label. Trees whose features never match any emitted
-pattern become cache misses and use the standard SpMM fallback (which
-remains lossless by construction).
+  - 'subfeature' : group by STRUCTURAL canonical label, then within each
+                   group greedy-relax a (mask, X_freq) signature until
+                   >= theta trees agree on the masked positions. Iterate
+                   peeling so a single structural group can yield
+                   multiple sub-patterns. Trees that don't match any
+                   pattern's signature become cache misses.
 """
 
 from collections import Counter, defaultdict
@@ -34,16 +32,83 @@ class Pattern:
     label: str
     tree: Tree
     mask: torch.Tensor          # [num_tree_nodes] bool; True = position fixed
-    X_freq: torch.Tensor        # [num_tree_nodes, num_features]; zero outside mask
+    X_freq: torch.Tensor        # [num_tree_nodes, num_features]
     freq: int
     class_label: int
 
 
+# ---- entry point ----------------------------------------------------------
+
+def mine_patterns(labeled_trees: List[Tuple[str, Tree, int]],
+                  theta: int,
+                  num_features: int,
+                  per_class: bool = True,
+                  mode: str = "subfeature",
+                  min_mask: int = 1) -> List[Pattern]:
+    """Mine patterns from a list of (label, canonical_tree, class) tuples.
+
+    The labels must have been produced with ``canonical_label(tree, mode)``
+    matching the same ``mode`` passed here.
+    """
+    if mode == "exact":
+        return _mine_exact(labeled_trees, theta, num_features, per_class)
+    if mode == "subfeature":
+        return _mine_subfeature(labeled_trees, theta, num_features,
+                                per_class, min_mask)
+    raise ValueError(f"Unknown mode: {mode!r}")
+
+
+# ---- exact tree matching --------------------------------------------------
+
+def _onehot_X_from_features(tree: Tree, num_features: int) -> torch.Tensor:
+    X = torch.zeros(tree.num_nodes, num_features, dtype=torch.float)
+    for i, f in enumerate(tree.features):
+        X[i, f] = 1.0
+    return X
+
+
+def _mine_exact(labeled_trees: List[Tuple[str, Tree, int]],
+                theta: int,
+                num_features: int,
+                per_class: bool) -> List[Pattern]:
+    """One pattern per unique label whose count >= theta. Full mask.
+
+    Stores (count, representative_tree) per group instead of accumulating
+    every tree -- in exact mode we only need one representative tree per
+    label because they are all isomorphic + feature-identical by
+    construction.
+    """
+    groups: dict = {}   # (label, class) -> [count, representative_tree]
+    for label, tree, y in labeled_trees:
+        key = (label, y if per_class else None)
+        if key in groups:
+            groups[key][0] += 1
+        else:
+            groups[key] = [1, tree]
+
+    patterns: List[Pattern] = []
+    for (label, y), (count, tree) in groups.items():
+        if count < theta:
+            continue
+        n_pos = tree.num_nodes
+        X_freq = _onehot_X_from_features(tree, num_features)
+        mask = torch.ones(n_pos, dtype=torch.bool)
+        patterns.append(Pattern(
+            label=label,
+            tree=tree,
+            mask=mask,
+            X_freq=X_freq,
+            freq=count,
+            class_label=y if y is not None else 0,
+        ))
+    return patterns
+
+
+# ---- sub-feature mining (iterative peeling) ------------------------------
+
 def _hits_set(feats: torch.Tensor,
               mode_indices: torch.Tensor,
               mask: torch.Tensor):
-    """Indices of trees whose features agree with mode_indices on every
-    masked position. Returns a Python set for cheap membership checks."""
     if not mask.any():
         return set(range(feats.size(0)))
     cols = mask.nonzero(as_tuple=True)[0]
@@ -55,17 +120,9 @@ def _greedy_pattern(trees: List[Tree],
                     theta: int,
                     num_features: int,
                     min_mask: int) -> Optional[Tuple[torch.Tensor, torch.Tensor, List[int]]]:
-    """Find one (mask, X_freq) signature with >= theta agreements among
-    the given list of canonicalized trees, using the greedy
-    drop-least-frequent-position heuristic.
-
-    Returns (mask, X_freq, hit_indices) or None if no signature with
-    >= theta agreements and at least min_mask masked positions exists.
-    """
     if len(trees) < theta:
         return None
     n_pos = trees[0].num_nodes
-
     feats = torch.tensor([t.features for t in trees], dtype=torch.long)
 
     modes = torch.zeros(n_pos, dtype=torch.long)
@@ -96,25 +153,11 @@ def _greedy_pattern(trees: List[Tree],
     return mask, X_freq, sorted(hits)
 
 
-def mine_patterns(labeled_trees: List[Tuple[str, Tree, int]],
-                  theta: int,
-                  num_features: int,
-                  per_class: bool = True,
-                  min_mask: int = 1) -> List[Pattern]:
-    """Iterative peeling: emit one pattern per dominant sub-feature
-    signature, per (structural label, class) group.
-
-    Parameters
-    ----------
-    labeled_trees : list of (structural_label, canonical_tree, class_label).
-    theta         : minimum number of trees that must agree on a pattern's
-                    masked feature signature for the pattern to be emitted.
-    num_features  : feature dimensionality (for X_freq one-hot tensors).
-    per_class     : if True, mine separately per class label.
-    min_mask      : minimum number of masked positions a pattern must keep.
-                    Patterns with fewer masked positions would essentially
-                    duplicate the miss-fallback, so they are skipped.
-    """
+def _mine_subfeature(labeled_trees: List[Tuple[str, Tree, int]],
+                     theta: int,
+                     num_features: int,
+                     per_class: bool,
+                     min_mask: int) -> List[Pattern]:
     groups: dict = defaultdict(list)
     for label, tree, y in labeled_trees:
         groups[(label, y if per_class else None)].append(tree)

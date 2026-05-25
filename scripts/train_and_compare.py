@@ -1,17 +1,14 @@
 """Phase B: train Standard vs Cached GCN and compare.
 
-Loads the prebuilt cache, augments the dataset with pattern ids, runs
-lossless verification, then trains both models for N epochs across S
-seeds, and prints a comparison table.
+The mode (exact / subfeature) is read from the cache file -- you don't
+specify it here. Build the cache in the mode you want, then train_and_
+compare picks it up automatically.
 
 Usage
 -----
-    # First build the cache:
-    python -m scripts.build_cache --dataset PROTEINS
-
-    # Then run the experiment:
+    python -m scripts.build_cache --dataset PROTEINS --mode exact --theta 1
     python -m scripts.train_and_compare --dataset PROTEINS \
-        --cache-path cache/PROTEINS_L1_theta1.pt --seeds 0 1 2 3 4
+        --cache-path cache/PROTEINS_L1_theta1_exact.pt --seeds 0 1 2 3 4
 """
 
 import argparse
@@ -39,16 +36,15 @@ from src.train import (  # noqa: E402
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", default="PROTEINS")
-    ap.add_argument("--cache-path", default=None,
-                    help="defaults to cache/<dataset>_L1_theta1.pt")
+    ap.add_argument("--cache-path", required=True,
+                    help="path to the cache file produced by build_cache.py")
     ap.add_argument("--depth-L", type=int, default=1)
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--hidden-dim", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--seeds", type=int, nargs="+", default=[42])
-    ap.add_argument("--device", default=None,
-                    help="cuda or cpu; defaults to auto")
+    ap.add_argument("--device", default=None)
     args = ap.parse_args()
 
     device = torch.device(
@@ -56,29 +52,26 @@ def main():
         else ("cuda" if torch.cuda.is_available() else "cpu")
     )
     print(f"=== Phase B: train + compare ===")
-    print(f"device={device}  dataset={args.dataset}  epochs={args.epochs}  "
-          f"seeds={args.seeds}")
 
-    cache_path = args.cache_path or os.path.join(
-        "cache", f"{args.dataset}_L{args.depth_L}_theta1.pt"
-    )
-    print(f"\nLoading cache from {cache_path} ...")
-    cache = PatternCache.load(cache_path)
-    print(f"  |cache| = {len(cache)} patterns")
+    print(f"\nLoading cache from {args.cache_path} ...")
+    cache = PatternCache.load(args.cache_path)
+    print(f"  |cache| = {len(cache)} patterns  mode = {cache.mode!r}")
+
+    print(f"\ndevice={device}  dataset={args.dataset}  mode={cache.mode}  "
+          f"epochs={args.epochs}  seeds={args.seeds}")
 
     print("\nLoading + augmenting dataset...")
-    # Use a fixed seed for the dataset split so all seeds train on the same data.
     train, val, test, in_dim, num_classes = load_dataset(args.dataset, seed=42)
     t0 = time.time()
-    train_aug = augment_with_labels(train, depth_L=args.depth_L)
-    val_aug   = augment_with_labels(val,   depth_L=args.depth_L)
-    test_aug  = augment_with_labels(test,  depth_L=args.depth_L)
+    train_aug = augment_with_labels(train, depth_L=args.depth_L, mode=cache.mode)
+    val_aug   = augment_with_labels(val,   depth_L=args.depth_L, mode=cache.mode)
+    test_aug  = augment_with_labels(test,  depth_L=args.depth_L, mode=cache.mode)
     train_aug = attach_pattern_ids_and_residual(train_aug, cache)
     val_aug   = attach_pattern_ids_and_residual(val_aug,   cache)
     test_aug  = attach_pattern_ids_and_residual(test_aug,  cache)
     print(f"  augmentation: {(time.time()-t0):.2f}s")
 
-    print(f"\nCache hit rate:")
+    print("\nCache hit rate:")
     print(f"  train = {cache_hit_rate(train_aug)*100:.1f}%")
     print(f"  val   = {cache_hit_rate(val_aug)*100:.1f}%")
     print(f"  test  = {cache_hit_rate(test_aug)*100:.1f}%")
@@ -96,24 +89,21 @@ def main():
     assert diff_test  < 1e-4, f"lossless (test) FAILED: {diff_test}"
     print("  lossless invariant PASS")
 
-    # Per-seed training loop.
     std_results, cached_results = [], []
     for seed in args.seeds:
         print(f"\n========== seed = {seed} ==========")
         set_seed(seed)
 
-        train_loader_std = DataLoader(list(train_aug),
-                                      batch_size=args.batch_size, shuffle=True)
-        val_loader_std   = DataLoader(list(val_aug),
-                                      batch_size=args.batch_size)
-        test_loader_std  = DataLoader(list(test_aug),
-                                      batch_size=args.batch_size)
+        train_loader = DataLoader(list(train_aug),
+                                  batch_size=args.batch_size, shuffle=True)
+        val_loader   = DataLoader(list(val_aug),  batch_size=args.batch_size)
+        test_loader  = DataLoader(list(test_aug), batch_size=args.batch_size)
 
         set_seed(seed)
         std_model = StandardGCN(in_dim, args.hidden_dim, num_classes).to(device)
         print("--- Standard GCN ---")
         std_res = run_experiment(
-            std_model, train_loader_std, val_loader_std, test_loader_std,
+            std_model, train_loader, val_loader, test_loader,
             use_cache=False, epochs=args.epochs, lr=args.lr,
             tag="std", device=device,
         )
@@ -122,15 +112,14 @@ def main():
         set_seed(seed)
         cached_model = CachedGCN(in_dim, args.hidden_dim, num_classes,
                                  cache).to(device)
-        print("--- Cached GCN ---")
+        print(f"--- Cached GCN ({cache.mode}) ---")
         cached_res = run_experiment(
-            cached_model, train_loader_std, val_loader_std, test_loader_std,
+            cached_model, train_loader, val_loader, test_loader,
             use_cache=True, epochs=args.epochs, lr=args.lr,
             tag="cached", device=device,
         )
         cached_results.append(cached_res)
 
-    # Summary across seeds.
     def agg(results, key):
         return float(np.mean([r[key] for r in results])), \
                float(np.std([r[key] for r in results]))
@@ -143,6 +132,7 @@ def main():
     cac_time_m, cac_time_s = agg(cached_results, "avg_epoch_time_ms")
 
     print("\n=========================== Summary ===========================")
+    print(f"mode = {cache.mode}")
     print(f"             best_val           test@best_val      avg_epoch_ms")
     print(f"Standard : {std_val_m:.3f}+/-{std_val_s:.3f}    "
           f"{std_test_m:.3f}+/-{std_test_s:.3f}    "
